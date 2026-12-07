@@ -1,10 +1,12 @@
 # DeepSeek-V4.1-Flash-1017 on two DGX Sparks, native TensorFold
 
 [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (MIT) on the
-native TensorFold engine (Zig and CUDA, built from latest TensorFold `main`). It runs at TP=2 on two NVIDIA DGX Sparks
-(GB10, 128 GB unified each) over their dual-HCA CX7 RoCE link, with text, thinking, structured output (`libtfgrammar`),
-tool calling, **images** (native CUDA vision tower, up to 8 per request), and **video** (sampled frames via `libtfvideo`).
-It serves an OpenAI-compatible API with 8 slots and a 1,048,576-token context and KV pool.
+native TensorFold engine (Zig and CUDA, built from latest TensorFold `main` + 7 `sm_121` patches). Runs at TP=2 on two
+NVIDIA DGX Sparks (GB10, 128 GB unified each) over their dual-rail 200GbE CX7 RoCE link (MTU 9000 / RoCE 4096 B), with
+text, thinking, structured output (`libtfgrammar`), tool calling, **images** (native CUDA vision tower, up to 8 per
+request), **video** (sampled frames via `libtfvideo`), and built-in opt-in support for the **zero-copy Keys abliterated
+`wo_b` EXL3 overlay** (`scripts/stage.sh keys` + `KEYS_OVERLAY=1`, only 651 MiB extra disk/node, stock F16 MTP dtypes
+untouched). Serves an OpenAI-compatible API with 8 live slots and a 1,048,576-token context and split KV pool.
 
 ## What this is
 
@@ -35,6 +37,15 @@ This recipe pins `main` and applies seven focused patches (`engine/patches/`):
   [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)
   and [jayleaton/DeepSeek-V4.1-Flash-1017-EXL3-2.8bpw](https://huggingface.co/jayleaton/DeepSeek-V4.1-Flash-1017-EXL3-2.8bpw)
   also work by overriding `PACK_REPO`.
+- **Zero-copy Keys overlay (`scripts/stage.sh keys`, `KEYS_OVERLAY=1`):** First-class opt-in support for
+  [drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated)
+  (`exl3_wo_b_l10_35_mia29.safetensors`, L10-35 `wo_b` EXL3 `mul1` K=5 sidecar, pinned to revision
+  `de412d2249632903dace23399526e40a145aada5` and SHA-256 verified). Because TensorFold's `pack.zig` honors per-tensor
+  ownership in `model.safetensors.index.json`, `scripts/stage.sh keys` hardlinks all 39 stock shards untouched (only
+  651 MiB extra model disk per node), redirects only the 104 `layers.{10..35}.attn.wo_b.*` tensors to the sidecar, and
+  keeps stock F16 MTP dtypes intact (no 200 GB shard duplication, zero drafting collapse). Setting `KEYS_OVERLAY=1`
+  switches automatically to `${MODEL_DIR}-keys`, `${PREPARED_DIR}-keys`, and `${STATE_DIR}-keys` so stock and Keys
+  caches stay completely separate.
 - **The 1017 Engram tables** are packed from shards 47 and 48 of the 1017 base repo (`scripts/stage.sh engram`). Each
   rank keeps its own ~95 GB half on local NVMe.
 - **Native assets** (`scripts/stage.sh assets`): `engram-token-map.bin` (`tf-dsv41-token-map`), `rope.bin` (1,050,624
@@ -69,6 +80,28 @@ across prose / code / structured / list, first-token latency, and engine round c
 
 At a conservative `nvidia-smi -lgc 300,2100` cap (`20261207-014826-dsv41-speed8`, peak 54 C), aggregate throughput still
 reached 48.4 / 89.0 / 66.1 / 69.2 tok/s at 1 stream and 146.3 / 208.3 / 138.3 / 206.4 tok/s at 8 streams (121.9 ms/round).
+
+### Keys overlay (`KEYS_OVERLAY=1`) throughput & quality
+
+Verified on the exact same 7-patch engine and dual-rail RoCE setup (`nvidia-smi -lgc 300,2350`, 64 C peak, 0 us thermal
+throttling, `calib-zig` 21.2 / 72.1 ms verify and 4.15 ms DSpark pass, 0 suspect rows retimed; identical 103.73 GiB
+CUDA memory footprint to stock):
+
+| Streams | prose | code | structured | list | First token | Engine rounds |
+|---:|---:|---:|---:|---:|---:|---|
+| 1 | 58.1 | 93.1 | 70.4 | 67.1 | 0.19-0.27 s | 2.23 tok/round (60% acc, 30.9 ms) |
+| 2 | 83.3 | 127.4 | 98.0 | 148.4 | 0.35-0.48 s | 2.81 tok/round (65% acc, 49.1 ms) |
+| 4 | 109.8 | 155.7 | 128.0 | 186.5 | 0.56-0.92 s | 2.79 tok/round (64% acc, 77.7 ms) |
+| 8 | 138.4 | 203.1 | 163.2 | 209.5 | 1.30-1.76 s | 2.67 tok/round (63% acc, 122.5 ms) |
+
+| Gate (`KEYS_OVERLAY=1`) | Result |
+|---|---|
+| Logic gate (thinking off) | **10/10 (100.0%)** at **73.5 tok/s** (0 cut, 0 errors) |
+| Logic gate (thinking on) | **10/10 (100.0%)** at **64.8 tok/s** (avg 1,281 reasoning chars, 68.2 s total, 0 leaks) |
+| Structured output (`libtfgrammar`) | **18/18 obey**, drafted == plain **12/12**, bad regex -> 400 |
+| Tool calling | **5/5** tool cases right (`68.1 tok/s`) |
+| Built-in vision check | **6/6 (100.0%)** at **39.5 tok/s** |
+| Speculative decoding | Drafted **70.3** vs Plain **46.5 tok/s** (**1.51x**), **4/4** exact greedy parity (distinct SHAs confirming Keys weights active) |
 
 ### Live verification checks
 
@@ -133,7 +166,10 @@ Live interactive results (side-by-side Before/After replies and full Chain of Th
 ## Requirements
 
 - **Hardware:** two DGX Sparks with their CX7 ports cabled and addressed, Docker with the NVIDIA runtime and RDMA
-  devices, and passwordless ssh from the head to the worker over the link.
+  devices, and passwordless ssh from the head to the worker over the link. For full 200 Gbps RoCE bandwidth and lowest
+  multi-stream latency, bring up **both** CX7 PCIe rails on the cabled QSFP port (e.g. `enp1s0f0np0` + `enP2p1s0f0np0`,
+  or `enp1s0f1np1` + `enP2p1s0f1np1`), set `mtu 9000` on both rails (`ibv_devinfo` should report `active_mtu: 4096 (5)`),
+  and pass both HCAs in `NCCL_IB_HCA`.
 - **Asset build image:** `nvcr.io/nvidia/pytorch:26.07-py3` (provides Triton 3.7.1 + PyTorch for `scripts/stage.sh assets`;
   override with `TRITON_IMAGE`).
 - **Each node's NVMe:**
@@ -157,7 +193,13 @@ git clone --recurse-submodules https://github.com/BobClawblaw/deepseek-v41-flash
 cd deepseek-v41-flash-1017-2x-dgx-sparks
 scripts/stage.sh setup      # writes config/native.env: fill in every <placeholder>
 scripts/stage.sh all        # weights, Engram, Docker engine image, assets, cache
+
+# Option A: serve stock 1017 EXL3 pack
 scripts/stage.sh start      # generates/syncs shared rank secret, launches rank 1 on worker, rank 0 on head
+
+# Option B: serve zero-copy Keys abliterated L10-35 wo_b EXL3 overlay (gated HF repo; requires 'hf auth login' or HF_TOKEN)
+scripts/stage.sh keys                 # downloads & SHA-256 verifies 651 MiB sidecar, builds ${MODEL_DIR}-keys on both nodes
+KEYS_OVERLAY=1 scripts/stage.sh start # or set KEYS_OVERLAY=1 in config/native.env
 ```
 
 - **Multi-host TP bootstrap key:** latest TensorFold requires a shared `0600` rank key (`TF_RANK_SECRET_FILE`) across
@@ -167,19 +209,8 @@ scripts/stage.sh start      # generates/syncs shared rank secret, launches rank 
   boot writes ~99 GB of prepared weights per node (~8 minutes); subsequent boots load from prepared cache in ~2-5 minutes
   including graph capture and calibration.
 - **Stopping:** `scripts/stage.sh stop` lets rank 0 drain cleanly, then stops rank 1.
-- **Optional zero-copy Keys overlay (`KEYS_OVERLAY=1`):** For the
-  [drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated)
-  L10-35 `wo_b` EXL3 `mul1` K=5 sidecar (gated on Hugging Face; requires accepting terms and `hf auth login` or
-  `HF_TOKEN`):
-  ```bash
-  scripts/stage.sh keys                       # downloads & verifies 651 MiB sidecar, builds zero-copy ${MODEL_DIR}-keys on both nodes
-  KEYS_OVERLAY=1 scripts/stage.sh start       # serves ${MODEL_DIR}-keys with separate ${PREPARED_DIR}-keys and ${STATE_DIR}-keys
-  ```
-  Because TensorFold's `pack.zig` honors per-tensor ownership in `model.safetensors.index.json`, `scripts/stage.sh keys`
-  hardlinks all 39 stock shards untouched (only 651 MiB extra model disk per node), redirects only the 104
-  `layers.{10..35}.attn.wo_b.*` entries to the sidecar, and keeps stock F16 MTP dtypes intact (zero drafting collapse).
-  Verified on our 7-patch engine at 2350 MHz: 10/10 logic off (73.5 tok/s) and thinking on (64.8 tok/s), 18/18 structured,
-  5/5 tools, 6/6 vision (39.5 tok/s), 4/4 exact speculative parity, and 138.4 / 203.1 / 163.2 / 209.5 tok/s at 8 streams.
+- **Switching between stock and Keys:** `KEYS_OVERLAY=1` uses `${MODEL_DIR}-keys`, `${PREPARED_DIR}-keys`, and
+  `${STATE_DIR}-keys`, leaving your stock directories untouched so switching back is just `KEYS_OVERLAY=0 scripts/stage.sh start`.
 
 Then:
 
