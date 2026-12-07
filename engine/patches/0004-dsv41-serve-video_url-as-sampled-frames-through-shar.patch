@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BobClawblaw <288991054+BobClawblaw@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:54:15 -0600
+Subject: [PATCH] dsv41: serve video_url as sampled frames through shared
+ VideoOffer and libtfvideo
+
+---
+ zig/src/core/engine_vision.zig                |   6 +-
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ .../families/deepseek_v41/serve/template.zig  |  21 ++-
+ .../families/deepseek_v41/vision_native.zig   | 120 ++++++++++++++++--
+ .../deepseek_v41/vision_native_test.zig       |  46 +++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/server/hf_text.zig                    |   4 +-
+ zig/src/server/images.zig                     |  14 +-
+ zig/src/server/vision_markers.zig             |   4 +-
+ 9 files changed, 191 insertions(+), 29 deletions(-)
+
+diff --git a/zig/src/core/engine_vision.zig b/zig/src/core/engine_vision.zig
+index 9c6db069c..a945040e7 100644
+--- a/zig/src/core/engine_vision.zig
++++ b/zig/src/core/engine_vision.zig
+@@ -78,9 +78,9 @@ pub const VideoOffer = struct {
+     video_token: u32,
+     /// The text the template writes for a video, swapped for ``video_token``'s text before encoding (Omni's `<video>`).
+     video_text: []const u8 = "",
+-    /// The tokens around each group's image tokens; the group's time follows as text.
+-    group_open: u32,
+-    group_close: u32,
++    /// Optional added tokens around each group's image tokens (null when the vision tower wraps its own spans).
++    group_open: ?u32 = null,
++    group_close: ?u32 = null,
+     time_first: ?u32 = null, // Qwen video groups place the timestamp before the rows marked by this token
+     /// The tokens the template wraps a video in (the video token among them): text that spells one stays text.
+     markers: []const u32 = &.{},
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 233bba13c..44749bd60 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -40,13 +40,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "DeepSeek strict env: the shared table holds all 108 settings: 53 switches, 24 integers, 19 reals and 12 structured" {
++test "DeepSeek strict env: the shared table holds all 109 settings: 53 switches, 25 integers, 19 reals and 12 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .dsv41) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 53, 24, 19, 12 }, counts);
++    try t.expectEqual([4]usize{ 53, 25, 19, 12 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_BIAS_VL").kind);
+ }
+diff --git a/zig/src/families/deepseek_v41/serve/template.zig b/zig/src/families/deepseek_v41/serve/template.zig
+index 0e0516a77..42a04c7eb 100644
+--- a/zig/src/families/deepseek_v41/serve/template.zig
++++ b/zig/src/families/deepseek_v41/serve/template.zig
+@@ -18,6 +18,8 @@ pub const CALLS_CLOSE = "</" ++ DSML ++ " calls>";
+ pub const IMAGE = "<｜deepseek_image｜>";
+ /// A zero-width space after ``<``: the same text, ordinary BPE tokens, never the image id.
+ pub const IMAGE_ESCAPED = "<\u{200b}｜deepseek_image｜>";
++pub const VIDEO = "<|place_holder_mm_span_0436|>";
++pub const VIDEO_ESCAPED = "<\u{200b}|place_holder_mm_span_0436|>";
+ 
+ /// Named reasoning budgets observed at the chat endpoint; none turns thinking off.
+ pub const efforts = [_]struct { []const u8, ?u8 }{ .{ "none", null }, .{ "minimal", 50 }, .{ "low", 50 }, .{ "medium", 75 }, .{ "high", 75 }, .{ "xhigh", 75 }, .{ "max", 100 } };
+@@ -151,6 +153,10 @@ fn isImagePart(t: []const u8) bool {
+     return std.mem.eql(u8, t, "image_url") or std.mem.eql(u8, t, "image") or std.mem.eql(u8, t, "input_image");
+ }
+ 
++fn isVideoPart(t: []const u8) bool {
++    return std.mem.eql(u8, t, "video_url");
++}
++
+ /// OpenAI ``content``: a string, null, or a list of text parts joined by blank lines; image parts through the hook.
+ fn text(r: *R, content: ?Value, where: []const u8, index: usize, image: ?ImageHook) Error!Content {
+     const v = content orelse return .{};
+@@ -173,15 +179,20 @@ fn text(r: *R, content: ?Value, where: []const u8, index: usize, image: ?ImageHo
+                                 const s = try scalarText(r.a, t) orelse return r.refuse("messages[{d}].{s}: a text part's text must be a string", .{ index, where });
+                                 try out.appendSlice(r.a, s);
+                             }
+-                        } else if (isImagePart(name)) {
+-                            const hook = image orelse return r.refuse("messages[{d}].{s}: images are not served by this DeepSeek-V4.1 build", .{ index, where });
++                        } else if (isImagePart(name) or isVideoPart(name)) {
++                            const video = isVideoPart(name);
++                            const hook = image orelse return if (video)
++                                r.refuse("messages[{d}].{s}: videos are not served by this DeepSeek-V4.1 build", .{ index, where })
++                            else
++                                r.refuse("messages[{d}].{s}: images are not served by this DeepSeek-V4.1 build", .{ index, where });
+                             const start = out.items.len;
+                             const marker = hook.text(hook.ctx, part);
+                             try out.appendSlice(r.a, marker);
++                            const token = if (video and std.mem.indexOf(u8, marker, VIDEO) != null) VIDEO else IMAGE;
+                             var at: usize = 0;
+-                            while (std.mem.indexOfPos(u8, marker, at, IMAGE)) |hit| {
+-                                try images.append(r.a, .{ start + hit, start + hit + IMAGE.len });
+-                                at = hit + IMAGE.len;
++                            while (std.mem.indexOfPos(u8, marker, at, token)) |hit| {
++                                try images.append(r.a, .{ start + hit, start + hit + token.len });
++                                at = hit + token.len;
+                             }
+                         } else return r.refuse("messages[{d}].{s}: unsupported content part of type {s}", .{ index, where, if (name.len > 0) name else "(none)" });
+                     },
+diff --git a/zig/src/families/deepseek_v41/vision_native.zig b/zig/src/families/deepseek_v41/vision_native.zig
+index 87d6ccb48..ed70f459c 100644
+--- a/zig/src/families/deepseek_v41/vision_native.zig
++++ b/zig/src/families/deepseek_v41/vision_native.zig
+@@ -3,22 +3,41 @@ const std = @import("std");
+ const api = @import("engine_api");
+ const prep = @import("vision/prep.zig");
+ const decode = @import("vision/decode.zig");
++const pixels_mod = @import("vision/pixels.zig");
+ const held = @import("vision/held.zig");
+ const vids = @import("vision/vids.zig");
+ const Allocator = std.mem.Allocator;
+ 
++/// Placeholder token for video_url parts (expanded by server/images.zig before reaching the model).
++pub const VIDEO_TOKEN: u32 = 129265;
++pub const DEFAULT_VIDEO_MAX_FRAMES: u32 = 8;
++
+ pub const Native = struct {
+     gpa: Allocator,
+     io: std.Io,
+     settings: prep.Settings,
+     limits: api.VisionOpen,
++    video_max_frames: u32 = DEFAULT_VIDEO_MAX_FRAMES,
++    image_markers: [1]u32,
++    video_markers: [2]u32,
+     registry: vids.Registry,
+ 
+     pub fn init(gpa: Allocator, io: std.Io, settings: prep.Settings, limits: api.VisionOpen) !Native {
+         if (settings.patch != 14 or settings.downsample != 3) return error.UnsupportedVisionGeometry;
+         if (limits.image_tokens < 5 or limits.image_tokens > (1 << 16) or limits.max_images == 0)
+             return error.BadVisionLimits;
+-        return .{ .gpa = gpa, .io = io, .settings = settings, .limits = limits, .registry = .{ .gpa = gpa } };
++        const env_frames = try @import("sys").environment.read(u32, "TF_DSV41_VIDEO_MAX_FRAMES", DEFAULT_VIDEO_MAX_FRAMES);
++        const cap_frames = @min(env_frames, limits.max_frames);
++        return .{
++            .gpa = gpa,
++            .io = io,
++            .settings = settings,
++            .limits = limits,
++            .video_max_frames = cap_frames,
++            .image_markers = .{settings.image_token},
++            .video_markers = .{ settings.image_token, VIDEO_TOKEN },
++            .registry = .{ .gpa = gpa },
++        };
+     }
+ 
+     pub fn deinit(n: *Native) void {
+@@ -26,18 +45,32 @@ pub const Native = struct {
+     }
+ 
+     pub fn offer(n: *Native) api.Vision {
+-        return .{ .ctx = n, .prepare = prepare, .image_token = n.settings.image_token, .image_tokens = n.limits.image_tokens, .max_images = n.limits.max_images };
++        const video: ?api.VideoOffer = if (n.limits.video_tokens >= 5 and n.limits.max_videos > 0 and n.video_max_frames > 0) .{
++            .prepare = prepareVideo,
++            .video_token = VIDEO_TOKEN,
++            .group_open = null,
++            .group_close = null,
++            .markers = &n.video_markers,
++            .video_tokens = n.limits.video_tokens,
++            .max_videos = n.limits.max_videos,
++            .max_frames = n.video_max_frames,
++        } else null;
++        return .{
++            .ctx = n,
++            .prepare = prepare,
++            .image_token = n.settings.image_token,
++            .markers = &n.image_markers,
++            .image_tokens = n.limits.image_tokens,
++            .max_images = n.limits.max_images,
++            .video = video,
++        };
+     }
+ 
+-    fn prepare(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
+-        const n: *Native = @ptrCast(@alignCast(ctx));
+-        if (bytes.len > n.settings.max_bytes) return error.TooLarge;
++    fn prepareRgb(n: *const Native, a: Allocator, rgb: pixels_mod.Rgb, max_tokens: u32) !api.PreparedImage {
++        if (@as(u64, rgb.w) * rgb.h > n.settings.max_pixels) return error.TooLarge;
+         var settings = n.settings;
+-        settings.cap_tokens = @min(@min(settings.budget(), n.limits.image_tokens), max_tokens);
++        settings.cap_tokens = @min(settings.budget(), max_tokens);
+         if (settings.cap_tokens < 5) return error.NoGrid;
+-        var which: []const u8 = "";
+-        var rgb = try decode.rgb(a, bytes, settings.max_pixels, &which);
+-        defer rgb.deinit(a);
+         var p = try prep.preprocess(a, rgb, &settings);
+         defer p.deinit(a);
+         if (@as(u64, p.vit_h) * p.vit_w < 16) return error.UnsupportedVisionGeometry;
+@@ -47,9 +80,74 @@ pub const Native = struct {
+         return .{ .pixels = pixels, .gh = p.vit_h, .gw = p.vit_w, .tokens = p.tokens(), .hash = std.mem.readInt(u64, p.digest[0..8], .little) };
+     }
+ 
++    fn prepare(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
++        const n: *Native = @ptrCast(@alignCast(ctx));
++        if (bytes.len > n.settings.max_bytes) return error.TooLarge;
++        var which: []const u8 = "";
++        var rgb = try decode.rgb(a, bytes, n.settings.max_pixels, &which);
++        defer rgb.deinit(a);
++        return n.prepareRgb(a, rgb, @min(n.limits.image_tokens, max_tokens));
++    }
++
++    /// Sample video_url evenly at up to 2 fps (capped by TF_DSV41_VIDEO_MAX_FRAMES) and preprocess each frame as an image.
++    fn prepareVideo(ctx: *anyopaque, a: Allocator, src: api.VideoSource, max_tokens: u32, max_frames: u32) !api.PreparedVideo {
++        const n: *Native = @ptrCast(@alignCast(ctx));
++        if (src.frames == 0 or src.rate_num == 0 or src.rate_den == 0) return error.VideoTooShort;
++        const cap = @min(max_frames, n.video_max_frames);
++        if (cap == 0) return error.VideoTooLarge;
++        const dur = @as(f64, @floatFromInt(src.frames)) * @as(f64, @floatFromInt(src.rate_den)) / @as(f64, @floatFromInt(src.rate_num));
++        const want_f = @floor(dur * 2.0);
++        if (want_f < 1.0) return error.VideoTooShort;
++        const target: u32 = @intCast(@min(@as(u64, cap), @min(src.frames, @as(u64, @intFromFloat(want_f)))));
++        var idx_list: std.ArrayList(u32) = .empty;
++        for (0..target) |k| {
++            const pos = @floor((@as(f64, @floatFromInt(k)) + 0.5) * @as(f64, @floatFromInt(src.frames)) / @as(f64, @floatFromInt(target)));
++            const idx: u32 = @intCast(@min(src.frames - 1, @as(u64, @intFromFloat(@max(0.0, pos)))));
++            if (idx_list.items.len == 0 or idx > idx_list.items[idx_list.items.len - 1]) try idx_list.append(a, idx);
++        }
++        const indices = idx_list.items;
++        if (indices.len == 0) return error.VideoTooShort;
++        const per_frame: u32 = max_tokens / @as(u32, @intCast(indices.len));
++        if (per_frame < 5) return error.VideoTooLarge;
++
++        const groups = try a.alloc(api.PreparedImage, indices.len);
++        const times = try a.alloc(f64, indices.len);
++        const labels = try a.alloc([]const u8, indices.len);
++        const seen = try a.alloc(bool, indices.len);
++        @memset(seen, false);
++        for (indices, 0..) |idx, k| {
++            times[k] = (@as(f64, @floatFromInt(idx)) + 0.5) * @as(f64, @floatFromInt(src.rate_den)) / @as(f64, @floatFromInt(src.rate_num));
++            labels[k] = try std.fmt.allocPrint(a, "{s}Frame at {d:.1} seconds:\n", .{ if (k == 0) "" else "\n", times[k] });
++        }
++        const Collector = struct {
++            native: *const Native,
++            a: Allocator,
++            per_frame: u32,
++            groups: []api.PreparedImage,
++            seen: []bool,
++            fn take(c_ptr: *anyopaque, k: usize, rgb_bytes: []const u8, w: u32, h: u32, stride: usize) anyerror!void {
++                const c: *@This() = @ptrCast(@alignCast(c_ptr));
++                if (k >= c.groups.len or w == 0 or h == 0) return error.BadVideoFrame;
++                const row_bytes = @as(usize, w) * 3;
++                if (stride < row_bytes or rgb_bytes.len < @as(usize, h - 1) * stride + row_bytes) return error.BadVideoFrame;
++                const packed_rgb = try c.a.alloc(u8, row_bytes * h);
++                defer c.a.free(packed_rgb);
++                for (0..h) |y| @memcpy(packed_rgb[y * row_bytes ..][0..row_bytes], rgb_bytes[y * stride ..][0..row_bytes]);
++                c.groups[k] = try c.native.prepareRgb(c.a, .{ .w = w, .h = h, .data = packed_rgb }, c.per_frame);
++                c.seen[k] = true;
++            }
++        };
++        var col: Collector = .{ .native = n, .a = a, .per_frame = per_frame, .groups = groups, .seen = seen };
++        try src.decode(src.ctx, indices, .{ .ctx = &col, .take = Collector.take });
++        for (seen) |ok| if (!ok) return error.BadVideoFrame;
++        return .{ .groups = groups, .times = times, .labels = labels };
++    }
++
+     /// Allocate in a request arena and retain until its finished event, including cancellation.
+     pub fn request(n: *Native, a: Allocator, src: *const api.Request) !Owned {
+-        if (src.images.len > n.limits.max_images) return error.TooManyImages;
++        const max_imgs = @as(u64, n.limits.max_images) + @as(u64, n.limits.max_videos) * n.video_max_frames;
++        const max_toks = @as(u64, n.limits.image_tokens) + n.limits.video_tokens;
++        if (src.images.len > max_imgs) return error.TooManyImages;
+         for (src.images) |im| {
+             if (im.gh == 0 or im.gw == 0 or im.gh > 4096 or im.gw > 4096) return error.VisionGrid;
+             if (@as(u64, im.gh) * im.gw < 16) return error.UnsupportedVisionGeometry;
+@@ -74,7 +172,7 @@ pub const Native = struct {
+             const lw = (im.gw + 2) / 3;
+             if (im.tokens != prep.spanLen(lh, lw)) return error.VisionGrid;
+             total += im.tokens;
+-            if (total > n.limits.image_tokens) return error.TooManyImageTokens;
++            if (total > max_toks) return error.TooManyImageTokens;
+             const stop = std.math.add(usize, im.at, im.tokens) catch return error.VisionGrid;
+             if (im.at < end or stop > prompt.len) return error.VisionGrid;
+             end = stop;
+diff --git a/zig/src/families/deepseek_v41/vision_native_test.zig b/zig/src/families/deepseek_v41/vision_native_test.zig
+index 1385d008f..543c9d984 100644
+--- a/zig/src/families/deepseek_v41/vision_native_test.zig
++++ b/zig/src/families/deepseek_v41/vision_native_test.zig
+@@ -127,3 +127,49 @@ test "native admission refuses nine patches before allocation and accepts eighte
+     try t.expectEqual(@as(u64, 5), image.n_vids);
+     for (image.patches[0..pixels.len]) |value| try t.expectEqual(@as(u16, 0x3f80), value);
+ }
++
++test "native video offer samples up to 2 fps capped at max frames and preprocesses frames" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var n = try native.Native.init(t.allocator, t.io, .{}, .{ .image_tokens = 1024, .max_images = 8, .video_tokens = 2048, .max_videos = 2, .max_frames = 8 });
++    defer n.deinit();
++    const offer = n.offer();
++    // Overwrite stack space before inspecting returned marker slices (guards against dangling temporaries).
++    const clobber = struct {
++        noinline fn run() u8 {
++            var pad: [256]u8 = @splat(0xaa);
++            std.mem.doNotOptimizeAway(&pad);
++            return pad[0];
++        }
++    };
++    _ = clobber.run();
++    try t.expectEqualSlices(u32, &.{prep.IMAGE_TOKEN}, offer.markers);
++    const vo = offer.video orelse return error.TestUnexpectedResult;
++    try t.expectEqualSlices(u32, &.{ prep.IMAGE_TOKEN, native.VIDEO_TOKEN }, vo.markers);
++    try t.expectEqual(@as(u32, native.VIDEO_TOKEN), vo.video_token);
++    try t.expectEqual(@as(?u32, null), vo.group_open);
++    try t.expectEqual(@as(?u32, null), vo.group_close);
++    const Fake = struct {
++        seen: usize = 0,
++        fn decode(ctx: *anyopaque, indices: []const u32, sink: api.FrameSink) anyerror!void {
++            const f: *@This() = @ptrCast(@alignCast(ctx));
++            var buf: [64 * 64 * 3]u8 = undefined;
++            for (indices, 0..) |_, k| {
++                @memset(&buf, @intCast((k * 31) & 0xff));
++                try sink.take(sink.ctx, k, &buf, 64, 64, 64 * 3);
++                f.seen += 1;
++            }
++        }
++    };
++    var fake: Fake = .{};
++    const src: api.VideoSource = .{ .frames = 120, .rate_num = 30, .rate_den = 1, .width = 64, .height = 64, .ctx = &fake, .decode = Fake.decode };
++    const pv = try vo.prepare(offer.ctx, a, src, 2048, 8);
++    try t.expectEqual(@as(usize, 8), pv.groups.len);
++    try t.expectEqual(@as(usize, 8), fake.seen);
++    try t.expectEqualStrings("Frame at 0.3 seconds:\n", pv.labels[0]);
++    try t.expectEqualStrings("\nFrame at 0.8 seconds:\n", pv.labels[1]);
++    for (pv.groups) |g| try t.expect(g.tokens >= 5 and g.tokens <= 256);
++    const short: api.VideoSource = .{ .frames = 5, .rate_num = 30, .rate_den = 1, .width = 64, .height = 64, .ctx = &fake, .decode = Fake.decode };
++    try t.expectError(error.VideoTooShort, vo.prepare(offer.ctx, a, short, 2048, 8));
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index abdca0590..71e2276fd 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -85,6 +85,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_UP_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_IMAGES", .scope = .dsv41, .kind = .word, .trim = " ", .words = &.{ "0", "native" }, .forms = "native or 0" },
++    .{ .name = "TF_DSV41_VIDEO_MAX_FRAMES", .scope = .dsv41, .kind = .u32, .trim = " ", .min = 1, .max = 32, .forms = "a whole frame count from 1 to 32 (default 8)" },
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+     .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48 or 64" },
+ };
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 25f9725a3..1e339006d 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -409,7 +409,9 @@ pub const HfText = struct {
+         return .{ .text = out.text, .spans = out.spans };
+     }
+ 
+-    fn imageMarker(_: ?*anyopaque, _: Value) []const u8 {
++    fn imageMarker(_: ?*anyopaque, part: Value) []const u8 {
++        if (part == .object) if (part.get("type")) |kind| if (kind == .string and std.mem.eql(u8, kind.string, "video_url"))
++            return dsv41.VIDEO;
+         return dsv41.IMAGE;
+     }
+ 
+diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
+index 74133a8e9..b9d5d7244 100644
+--- a/zig/src/server/images.zig
++++ b/zig/src/server/images.zig
+@@ -271,11 +271,15 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
+                     try key.appendSlice(cx.a, words);
+                 }
+                 if (clip.labels.len == 0 and o.time_first != null) try appendTime(cx, text, &out_ids, &key, secs, true);
+-                try out_ids.append(cx.a, o.group_open);
+-                try key.append(cx.a, o.group_open);
+-                try placeImage(cx.a, &out_ids, &key, &imgs, o.time_first orelse v.image_token, g, true);
+-                try out_ids.append(cx.a, o.group_close);
+-                try key.append(cx.a, image_key.close(g.hash));
++                if (o.group_open) |open| {
++                    try out_ids.append(cx.a, open);
++                    try key.append(cx.a, open);
++                }
++                try placeImage(cx.a, &out_ids, &key, &imgs, o.time_first orelse v.image_token, g, o.group_open != null);
++                if (o.group_close) |cl| {
++                    try out_ids.append(cx.a, cl);
++                    try key.append(cx.a, image_key.close(g.hash));
++                }
+                 if (clip.labels.len > 0) continue;
+                 if (o.time_first == null) try appendTime(cx, text, &out_ids, &key, secs, false);
+             }
+diff --git a/zig/src/server/vision_markers.zig b/zig/src/server/vision_markers.zig
+index 6e5def6f2..71babe74b 100644
+--- a/zig/src/server/vision_markers.zig
++++ b/zig/src/server/vision_markers.zig
+@@ -11,8 +11,8 @@ pub fn firstUnsafe(text: Text, vision: api.Vision) ?u32 {
+     };
+     if (vision.video) |video| {
+         if (!text.isAdded(video.video_token)) return video.video_token;
+-        if (!text.isAdded(video.group_open)) return video.group_open;
+-        if (!text.isAdded(video.group_close)) return video.group_close;
++        if (video.group_open) |id| if (!text.isAdded(id)) return id;
++        if (video.group_close) |id| if (!text.isAdded(id)) return id;
+         for (video.markers) |id| if (!text.isAdded(id)) return id;
+         if (video.time_first) |id| if (!text.isAdded(id)) return id;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

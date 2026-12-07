@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BobClawblaw <288991054+BobClawblaw@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:50:38 -0600
+Subject: [PATCH] dsv41: accept TF_DSV41_BIAS_VL directory paths in strict env
+ validation
+
+---
+ zig/src/families/deepseek_v41/env_startup_test.zig  | 4 ++--
+ zig/src/families/deepseek_v41/env_validate_test.zig | 5 +++--
+ zig/src/platform/environment_dsv41_rules.zig        | 2 +-
+ 3 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 67229b83e..b6f1ddef8 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -147,7 +147,7 @@ test "DeepSeek strict env: shared floor, graph room and reader counts retain the
+     _ = env.setenv("TF_DSV41_FLOOR_HARD_GIB", "", 1);
+     try t.expectEqual(@as(f64, 4), try b.hardFloorGiB());
+     try t.expect(!try v.imageBiasEnv());
+-    for ([_][:0]const u8{ "0", "1", " 0 " }) |raw| {
++    for ([_][:0]const u8{ "0", "1", " 0 ", "/model", "on" }) |raw| {
+         _ = env.setenv("TF_DSV41_BIAS_VL", raw, 1);
+         try t.expect(try v.imageBiasEnv());
+     }
+@@ -155,7 +155,7 @@ test "DeepSeek strict env: shared floor, graph room and reader counts retain the
+         _ = env.setenv("TF_DSV41_BIAS_VL", raw, 1);
+         try t.expect(!try v.imageBiasEnv());
+     }
+-    _ = env.setenv("TF_DSV41_BIAS_VL", "on", 1);
++    _ = env.setenv("TF_DSV41_BIAS_VL", "/model\n", 1);
+     try t.expectError(error.InvalidEnvironment, v.imageBiasEnv());
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 57cabdc88..233bba13c 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -40,14 +40,15 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "DeepSeek strict env: the shared table holds all 108 settings: 54 switches, 24 integers, 19 reals and 11 structured" {
++test "DeepSeek strict env: the shared table holds all 108 settings: 53 switches, 24 integers, 19 reals and 12 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .dsv41) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 54, 24, 19, 11 }, counts);
++    try t.expectEqual([4]usize{ 53, 24, 19, 12 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
++    try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_BIAS_VL").kind);
+ }
+ 
+ test "DeepSeek strict env: unset and each rule's permitted blank settings read as the caller's default" {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index c19b90980..abdca0590 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -15,7 +15,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LAYER_HASH", .scope = .dsv41, .kind = .path, .forms = "an opt-in per-rank hash prefix without control characters" },
+     .{ .name = "TF_DSV41_AOT_GUARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_PREFETCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-    .{ .name = "TF_DSV41_BIAS_VL", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (either selects the vision bias; unset or blank does not)" },
++    .{ .name = "TF_DSV41_BIAS_VL", .scope = .dsv41, .kind = .path, .trim = " ", .forms = "a directory path or flag without control characters (any non-blank value selects vision bias)" },
+     .{ .name = "TF_DSV41_FLOOR_PRICE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSIONS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SAMPLING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.54.0 (Apple Git-157)
+

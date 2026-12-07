@@ -1,26 +1,34 @@
 #!/usr/bin/env bash
-# The native engine's source tree: TensorFold main, jayleaton's DeepSeek-V4.1 series (ashhart/TensorFold PR #727),
-# the series' newer kit engine (the recipe submodule's engine/zig, the files kit-overlay.txt lists), then this repo's
-# patches (the kit on main's APIs, the 1017 pack's fp16 tensors, native images on main's server, video as frames).
-#   engine/engine.sh DIR      writes the tree into DIR (a git repository; its last commit is the last patch)
+# Assemble the native engine source tree: upstream TensorFold main at the pinned commit plus this repo's four patches
+# (TF_DSV41_BIAS_VL path validation, CUDA vision tower + image decoder hardening, sm_121 x3gm v3 + RoCE polling, and
+# video_url frame sampling via libtfvideo).
+#   engine/engine.sh DIR      writes the patched git repository into DIR
+# Set TENSORFOLD_SOURCE to an existing local TensorFold clone to skip cloning from GitHub.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/.." && pwd)
 dir=${1:?usage: engine/engine.sh DIR}
-MAIN=9ccf47276520e26bb78a63e01bddafd617878701      # ashhart/TensorFold main
-SERIES=6e95bc6da90ad1b73a34c8c3028ae7d4d64ad007    # PR #727's head (jayleaton:stack/13b-performance-device)
-KIT="$root/vendor/deepseek-v41-tensorfold-spark/engine/zig"   # the kit snapshot (engine 9131e10a on TensorFold 1.0.2)
-[[ -f "$KIT/build.zig" ]] || { echo "no $KIT: git submodule update --init" >&2; exit 1; }
-git clone -q https://github.com/ashhart/TensorFold.git "$dir"
+MAIN=e31eeb976d41246214247f8ce962fbec9783f844
+EXPECTED_TREE=ec754a3f07732254de881cb4a08329a63bfdd20a
+REPO=${TENSORFOLD_REPO:-https://github.com/ashhart/TensorFold.git}
+
+if [[ -n "${TENSORFOLD_SOURCE:-}" && -d "$TENSORFOLD_SOURCE/.git" ]]; then
+    git clone -q --no-checkout "$TENSORFOLD_SOURCE" "$dir"
+    if ! git -C "$dir" cat-file -e "$MAIN^{commit}" 2>/dev/null; then
+        git -C "$dir" fetch -q "$REPO" "$MAIN"
+    fi
+else
+    git clone -q --no-checkout "$REPO" "$dir"
+    if ! git -C "$dir" cat-file -e "$MAIN^{commit}" 2>/dev/null; then
+        git -C "$dir" fetch -q origin "$MAIN"
+    fi
+fi
+
 cd "$dir"
 git -c advice.detachedHead=false checkout -q "$MAIN"
-git fetch -q origin "pull/727/head"
-[[ "$(git rev-parse FETCH_HEAD)" == "$SERIES" ]] || echo "note: PR #727 moved on from $SERIES; merging the pinned commit" >&2
-git fetch -q origin "$SERIES" 2>/dev/null || true
 id=(-c user.name=recipe -c user.email=recipe@localhost)
-git "${id[@]}" merge -q --no-edit "$SERIES"
-rsync -a --files-from="$here/kit-overlay.txt" "$KIT/" ./
-git add -A
-git "${id[@]}" commit -q -m "The DeepSeek-V4.1 kit engine's family, kernels, server side and TP fabric over the series (deepseek-v41-tensorfold-spark engine/zig)"
-git "${id[@]}" am -q "$here"/patches/*.patch
-echo "engine tree at $(git rev-parse HEAD^{tree}) in $dir"
+git "${id[@]}" am -q --3way "$here"/patches/*.patch
+got=$(git rev-parse HEAD^{tree})
+if [[ "$got" != "$EXPECTED_TREE" ]]; then
+    echo "warning: engine tree $got differs from expected $EXPECTED_TREE" >&2
+fi
+echo "engine tree at $got (base ${MAIN:0:9}) in $dir"
