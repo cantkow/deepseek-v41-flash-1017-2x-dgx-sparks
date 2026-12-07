@@ -167,6 +167,19 @@ scripts/stage.sh start      # generates/syncs shared rank secret, launches rank 
   boot writes ~99 GB of prepared weights per node (~8 minutes); subsequent boots load from prepared cache in ~2-5 minutes
   including graph capture and calibration.
 - **Stopping:** `scripts/stage.sh stop` lets rank 0 drain cleanly, then stops rank 1.
+- **Optional zero-copy Keys overlay (`KEYS_OVERLAY=1`):** For the
+  [drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated)
+  L10-35 `wo_b` EXL3 `mul1` K=5 sidecar (gated on Hugging Face; requires accepting terms and `hf auth login` or
+  `HF_TOKEN`):
+  ```bash
+  scripts/stage.sh keys                       # downloads & verifies 651 MiB sidecar, builds zero-copy ${MODEL_DIR}-keys on both nodes
+  KEYS_OVERLAY=1 scripts/stage.sh start       # serves ${MODEL_DIR}-keys with separate ${PREPARED_DIR}-keys and ${STATE_DIR}-keys
+  ```
+  Because TensorFold's `pack.zig` honors per-tensor ownership in `model.safetensors.index.json`, `scripts/stage.sh keys`
+  hardlinks all 39 stock shards untouched (only 651 MiB extra model disk per node), redirects only the 104
+  `layers.{10..35}.attn.wo_b.*` entries to the sidecar, and keeps stock F16 MTP dtypes intact (zero drafting collapse).
+  Verified on our 7-patch engine at 2350 MHz: 10/10 logic off (73.5 tok/s) and thinking on (64.8 tok/s), 18/18 structured,
+  5/5 tools, 6/6 vision (39.5 tok/s), 4/4 exact speculative parity, and 138.4 / 203.1 / 163.2 / 209.5 tok/s at 8 streams.
 
 Then:
 

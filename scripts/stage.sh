@@ -7,8 +7,9 @@
 #   scripts/stage.sh engine    build patched TensorFold main tree + Docker image (with grammar, vision, video), load on worker
 #   scripts/stage.sh assets    generate engram-token-map.bin, rope.bin, sigs.json, and Triton sm_121 AOT cubins (4K + 2K), sync to worker
 #   scripts/stage.sh cache     copy dense-prefill table and create state/prepared/session directories on both nodes
-#   scripts/stage.sh all       run every staging step above in order
-#   scripts/stage.sh start     launch rank 1 on worker, then rank 0 on head
+#   scripts/stage.sh keys      optional: stage zero-copy Keys L10-35 wo_b EXL3 overlay (~651 MiB/node; gated HF repo)
+#   scripts/stage.sh all       run every staging step above in order (excluding optional keys)
+#   scripts/stage.sh start     launch rank 1 on worker, then rank 0 on head (set KEYS_OVERLAY=1 to serve Keys)
 #   scripts/stage.sh stop      stop rank 0 cleanly, then wait for rank 1
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,11 +22,32 @@ log() { printf '[stage] %s\n' "$*"; }
 PACK_REPO=${PACK_REPO:-Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw}
 BASE_REPO=${BASE_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}
 TRITON_IMAGE=${TRITON_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}
+KEYS_REPO=${KEYS_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
+KEYS_REV=${KEYS_REV:-de412d2249632903dace23399526e40a145aada5}
+KEYS_FILE="exl3_wo_b_l10_35_mia29.safetensors"
+KEYS_SHA256="dcefb4a735f4985e4a5097cad69a059d85453f3bba148af3fc98269c7ee1ff7c"
 
 env_file() {
     [[ -f $config ]] || { log "no $config: run 'scripts/stage.sh setup' and edit it"; exit 1; }
     grep -qE '^[A-Z_]+=.*<' "$config" && { log "$config still has <placeholders>"; exit 1; }
+    local cli_keys="${KEYS_OVERLAY:-${ABLIT:-}}"
     set -a; source "$config"; set +a
+    if [[ -n "$cli_keys" ]]; then
+        KEYS_OVERLAY="$cli_keys"
+    else
+        KEYS_OVERLAY="${KEYS_OVERLAY:-${ABLIT:-0}}"
+    fi
+}
+apply_keys_dirs() {
+    if [[ "${KEYS_OVERLAY:-0}" == 1 ]]; then
+        MODEL_DIR="${MODEL_DIR}-keys"
+        PREPARED_DIR="${PREPARED_DIR}-keys"
+        STATE_DIR="${STATE_DIR}-keys"
+        [[ -f "$MODEL_DIR/$KEYS_FILE" ]] || {
+            log "KEYS_OVERLAY=1: missing $MODEL_DIR/$KEYS_FILE (run 'scripts/stage.sh keys' first)"
+            exit 1
+        }
+    fi
 }
 wssh() { ssh -o BatchMode=yes "$WORKER_SSH" "$@"; }
 
@@ -150,9 +172,80 @@ cache() {
     rsync -a "$CACHE_DIR/" "$WORKER_SSH:$CACHE_DIR/"
 }
 
+build_keys_overlay_py() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, os, shutil, struct, sys
+from pathlib import Path
+
+src, dst, sidecar, sidecar_name = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+idx_path = src / "model.safetensors.index.json"
+if not idx_path.is_file():
+    sys.exit(f"[stage] missing stock index {idx_path}; run 'scripts/stage.sh weights' first")
+idx = json.loads(idx_path.read_text())
+wm = idx["weight_map"]
+if "layers.10.attn.wo_b.trellis" not in wm:
+    sys.exit(f"[stage] {src} does not match the 39-shard Mia EAQ v1 pack layout")
+
+with open(sidecar, "rb") as f:
+    n = struct.unpack("<Q", f.read(8))[0]
+    sh = json.loads(f.read(n))
+sh.pop("__metadata__", None)
+expected = {f"layers.{L}.attn.wo_b.{s}" for L in range(10, 36) for s in ("trellis", "suh", "svh", "mul1")}
+if set(sh.keys()) != expected:
+    sys.exit(f"[stage] sidecar {sidecar} tensor mismatch: got {len(sh)}, expected {len(expected)}")
+
+if dst.exists():
+    shutil.rmtree(dst)
+dst.mkdir(parents=True)
+for p in src.iterdir():
+    if p.name.startswith(".") or p.name == "model.safetensors.index.json":
+        continue
+    out = dst / p.name
+    if p.is_dir():
+        shutil.copytree(p, out)
+    elif p.suffix == ".safetensors":
+        os.link(p, out)
+    else:
+        shutil.copy2(p, out)
+os.link(sidecar, dst / sidecar_name)
+
+for k in sorted(expected):
+    if k not in wm:
+        sys.exit(f"[stage] stock index missing {k}")
+    wm[k] = sidecar_name
+(dst / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
+print(f"[stage] built zero-copy overlay {dst}: {len(expected)} wo_b tensors -> {sidecar_name} (stock shards hardlinked, MTP dtypes untouched)")
+PY
+}
+
+keys() {
+    env_file
+    local sidecar_dir="$(dirname "$MODEL_DIR")/keys-sidecar"
+    local sidecar="$sidecar_dir/$KEYS_FILE"
+    mkdir -p "$sidecar_dir" "${PREPARED_DIR}-keys" "${STATE_DIR}-keys/sessions"
+    if [[ ! -f "$sidecar" ]] || ! printf '%s  %s\n' "$KEYS_SHA256" "$sidecar" | sha256sum -c - >/dev/null 2>&1; then
+        log "downloading $KEYS_FILE from gated repo $KEYS_REPO@$KEYS_REV (accept terms on HF and login via 'hf auth login' or HF_TOKEN)"
+        hf download "$KEYS_REPO" "$KEYS_FILE" --revision "$KEYS_REV" --local-dir "$sidecar_dir" || {
+            log "download failed: accept terms at https://huggingface.co/$KEYS_REPO and authenticate with 'hf auth login' or HF_TOKEN"
+            exit 1
+        }
+        printf '%s  %s\n' "$KEYS_SHA256" "$sidecar" | sha256sum -c -
+    else
+        log "verified existing $sidecar"
+    fi
+    build_keys_overlay_py "$MODEL_DIR" "${MODEL_DIR}-keys" "$sidecar" "$KEYS_FILE"
+    wssh "mkdir -p '$sidecar_dir' '${PREPARED_DIR}-keys' '${STATE_DIR}-keys/sessions'"
+    if ! wssh "printf '%s  %s\n' '$KEYS_SHA256' '$sidecar' | sha256sum -c - >/dev/null 2>&1"; then
+        rsync -a "$sidecar" "$WORKER_SSH:$sidecar"
+    fi
+    wssh "$(declare -f build_keys_overlay_py); build_keys_overlay_py '$MODEL_DIR' '${MODEL_DIR}-keys' '$sidecar' '$KEYS_FILE'"
+    log "ready: set KEYS_OVERLAY=1 in $config (or run 'KEYS_OVERLAY=1 scripts/stage.sh start')"
+}
+
 run_rank() {
     local rank=$1
     env_file
+    apply_keys_dirs
     local prefix=${CONTAINER_PREFIX:-tensorfold-zig}
     local extra_env
     extra_env=$(env_flags)
@@ -188,6 +281,7 @@ run_rank() {
 
 start() {
     env_file
+    apply_keys_dirs
     local cfg secret
     cfg=$(realpath "$config")
     mkdir -p "$STATE_DIR"
@@ -201,10 +295,10 @@ start() {
     scp -q "$secret" "$WORKER_SSH:$secret"
     wssh "chmod 600 '$secret'"
     rsync -a --exclude build --exclude .git "$here/" "$WORKER_SSH:$here/"
-    wssh "CONFIG='$cfg' nohup '$here/scripts/stage.sh' run-rank 1 > /tmp/dsv41-r1.log 2>&1 < /dev/null &"
+    wssh "KEYS_OVERLAY='${KEYS_OVERLAY:-0}' CONFIG='$cfg' nohup '$here/scripts/stage.sh' run-rank 1 > /tmp/dsv41-r1.log 2>&1 < /dev/null &"
     sleep 2
-    CONFIG="$cfg" nohup "$here/scripts/stage.sh" run-rank 0 > /tmp/dsv41-r0.log 2>&1 < /dev/null &
-    log "starting; check /tmp/dsv41-r0.log (about 2 minutes once prepared, ~8 minutes on first boot)"
+    KEYS_OVERLAY="${KEYS_OVERLAY:-0}" CONFIG="$cfg" nohup "$here/scripts/stage.sh" run-rank 0 > /tmp/dsv41-r0.log 2>&1 < /dev/null &
+    log "starting (KEYS_OVERLAY=${KEYS_OVERLAY:-0}); check /tmp/dsv41-r0.log (about 2 minutes once prepared, ~8 minutes on first boot)"
 }
 
 stop() {
@@ -216,9 +310,9 @@ stop() {
 }
 
 case "${1:-}" in
-setup) setup ;; weights) weights ;; engram) engram ;; engine) engine ;; assets) assets ;; cache) cache ;;
+setup) setup ;; weights) weights ;; engram) engram ;; engine) engine ;; assets) assets ;; cache) cache ;; keys) keys ;;
 all) setup; weights; engram; engine; assets; cache ;;
 run-rank) shift; run_rank "$@" ;;
 start) start ;; stop) stop ;;
-*) sed -n '2,14p' "$0"; exit 2 ;;
+*) sed -n '2,15p' "$0"; exit 2 ;;
 esac
