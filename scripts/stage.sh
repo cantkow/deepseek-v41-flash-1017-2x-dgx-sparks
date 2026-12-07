@@ -88,7 +88,7 @@ engine() {
     fi
     local commit rev treehash
     commit=$(git -C "$tree" rev-parse --short HEAD)
-    rev=$(git -C "$tree" rev-parse HEAD~4)
+    rev=$(sed -n 's/^MAIN=//p' "$here/engine/engine.sh")
     treehash=$(git -C "$tree" rev-parse HEAD^{tree})
     # TensorFold's root .dockerignore excludes the source tree; replace it for this context build only
     printf '.git\n.zig-cache\nzig-out\n' > "$tree/.dockerignore"
