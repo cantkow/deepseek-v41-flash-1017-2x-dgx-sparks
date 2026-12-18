@@ -59,7 +59,7 @@ This recipe pins `main` and applies seven focused patches (`engine/patches/`):
 
 ## Measured
 
-Measured with [recipe-harness](https://github.com/BobClawblaw/recipe-harness) using target
+Measured with [recipe-harness](https://recipes.c21r.com) using target
 `harness/dsv41-1017-gb10-native-vision8.toml` on two DGX Sparks (GB10, TP=2 over dual-HCA RoCE, 8 slots, 1,048,576-token
 context and split KV pool, 4K prefill active above the 4.0 GiB hard floor, DSpark drafts, native vision + video,
 `libtfgrammar`).
@@ -114,23 +114,23 @@ CUDA memory footprint to stock):
 
 ### 10-question logic gate (Thinking Off vs Thinking On)
 
-Live interactive results (side-by-side Before/After replies and full Chain of Thought): [10-Question Logic Gate](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/) | [Run `20261207-020034-logic` Dossier](https://bobclawblaw.github.io/recipe-harness/target/dsv41-1017-gb10-native-vision8/20261207-020034-logic/)
+Live interactive results (side-by-side Before/After replies and full Chain of Thought): [10-Question Logic Gate](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/) | [Run `20261207-020034-logic` Dossier](https://recipes.c21r.com/target/dsv41-1017-gb10-native-vision8/20261207-020034-logic/)
 
 - **Thinking Off** (`max_tokens=4,096`): **10/10 (100.0%)** | **73.5 tok/s** | 5,743 completion tokens | 78.1s total | 0 truncated
 - **Thinking On** (`max_tokens=50,176`): **10/10 (100.0%)** | **66.2 tok/s** | 7,031 completion tokens | 21,423 reasoning chars | 106.3s total | 0 truncated | 0 `<think>` leaks
 
 | # | Question | Dimension | Ground Truth | Thinking Off | Thinking On | Delta | Trace |
 |---:|---|---|---:|---|---|---|---|
-| 1 | `river-capacity` | Premise faithfulness (anti-memorization) | `3` | **PASS** (`3`, 57.3 tok/s, 12.29s, 705 tok) | **PASS** (`3`, 64.0 tok/s, 55.28s, 3,540 tok, 12,419c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/river-capacity/) |
-| 2 | `syllogism` | Formal quantifier and syllogistic logic | `C` | **PASS** (`C`, 71.5 tok/s, 4.77s, 341 tok) | **PASS** (`C`, 63.1 tok/s, 3.87s, 244 tok, 722c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/syllogism/) |
-| 3 | `knights-knaves` | Self-referential truth-table deduction | `Bob` | **PASS** (`Bob`, 73.7 tok/s, 11.08s, 817 tok) | **PASS** (`Bob`, 59.7 tok/s, 7.00s, 418 tok, 1,090c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/knights-knaves/) |
-| 4 | `scheduling-csp` | Constraint satisfaction and ordering | `Delta` | **PASS** (`Delta`, 70.0 tok/s, 4.83s, 338 tok) | **PASS** (`Delta`, 68.7 tok/s, 4.37s, 300 tok, 853c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/scheduling-csp/) |
-| 5 | `bayes-base-rate` | Conditional probability (base-rate Bayes) | `25` | **PASS** (`25`, 77.4 tok/s, 2.43s, 188 tok) | **PASS** (`25`, 70.4 tok/s, 2.31s, 163 tok, 263c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/bayes-base-rate/) |
-| 6 | `state-tracking` | Sequential state tracking and mutation | `23` | **PASS** (`23`, 89.7 tok/s, 4.80s, 431 tok) | **PASS** (`23`, 70.7 tok/s, 4.24s, 300 tok, 905c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/state-tracking/) |
-| 7 | `code-trace` | Algorithmic control-flow simulation | `68` | **PASS** (`68`, 100.3 tok/s, 4.63s, 464 tok) | **PASS** (`68`, 88.4 tok/s, 4.96s, 438 tok, 750c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/code-trace/) |
-| 8 | `adversarial-pigeonhole` | Adversarial worst-case combinatorics | `21` | **PASS** (`21`, 68.7 tok/s, 21.26s, 1,460 tok) | **PASS** (`21`, 63.9 tok/s, 14.35s, 917 tok, 2,849c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/adversarial-pigeonhole/) |
-| 9 | `modular-crt` | Modular arithmetic (staggered schedules) | `58` | **PASS** (`58`, 87.7 tok/s, 7.51s, 659 tok) | **PASS** (`58`, 75.2 tok/s, 6.93s, 521 tok, 1,007c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/modular-crt/) |
-| 10 | `dedup-invariant` | Non-linear ratio conservation invariant | `100` | **PASS** (`100`, 75.4 tok/s, 4.51s, 340 tok) | **PASS** (`100`, 64.3 tok/s, 2.96s, 190 tok, 565c think) | both pass | [Before/After](https://bobclawblaw.github.io/recipe-harness/logic/dsv41-1017-gb10-native-vision8/dedup-invariant/) |
+| 1 | `river-capacity` | Premise faithfulness (anti-memorization) | `3` | **PASS** (`3`, 57.3 tok/s, 12.29s, 705 tok) | **PASS** (`3`, 64.0 tok/s, 55.28s, 3,540 tok, 12,419c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/river-capacity/) |
+| 2 | `syllogism` | Formal quantifier and syllogistic logic | `C` | **PASS** (`C`, 71.5 tok/s, 4.77s, 341 tok) | **PASS** (`C`, 63.1 tok/s, 3.87s, 244 tok, 722c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/syllogism/) |
+| 3 | `knights-knaves` | Self-referential truth-table deduction | `Bob` | **PASS** (`Bob`, 73.7 tok/s, 11.08s, 817 tok) | **PASS** (`Bob`, 59.7 tok/s, 7.00s, 418 tok, 1,090c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/knights-knaves/) |
+| 4 | `scheduling-csp` | Constraint satisfaction and ordering | `Delta` | **PASS** (`Delta`, 70.0 tok/s, 4.83s, 338 tok) | **PASS** (`Delta`, 68.7 tok/s, 4.37s, 300 tok, 853c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/scheduling-csp/) |
+| 5 | `bayes-base-rate` | Conditional probability (base-rate Bayes) | `25` | **PASS** (`25`, 77.4 tok/s, 2.43s, 188 tok) | **PASS** (`25`, 70.4 tok/s, 2.31s, 163 tok, 263c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/bayes-base-rate/) |
+| 6 | `state-tracking` | Sequential state tracking and mutation | `23` | **PASS** (`23`, 89.7 tok/s, 4.80s, 431 tok) | **PASS** (`23`, 70.7 tok/s, 4.24s, 300 tok, 905c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/state-tracking/) |
+| 7 | `code-trace` | Algorithmic control-flow simulation | `68` | **PASS** (`68`, 100.3 tok/s, 4.63s, 464 tok) | **PASS** (`68`, 88.4 tok/s, 4.96s, 438 tok, 750c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/code-trace/) |
+| 8 | `adversarial-pigeonhole` | Adversarial worst-case combinatorics | `21` | **PASS** (`21`, 68.7 tok/s, 21.26s, 1,460 tok) | **PASS** (`21`, 63.9 tok/s, 14.35s, 917 tok, 2,849c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/adversarial-pigeonhole/) |
+| 9 | `modular-crt` | Modular arithmetic (staggered schedules) | `58` | **PASS** (`58`, 87.7 tok/s, 7.51s, 659 tok) | **PASS** (`58`, 75.2 tok/s, 6.93s, 521 tok, 1,007c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/modular-crt/) |
+| 10 | `dedup-invariant` | Non-linear ratio conservation invariant | `100` | **PASS** (`100`, 75.4 tok/s, 4.51s, 340 tok) | **PASS** (`100`, 64.3 tok/s, 2.96s, 190 tok, 565c think) | both pass | [Before/After](https://recipes.c21r.com/logic/dsv41-1017-gb10-native-vision8/dedup-invariant/) |
 
 ### Speculative decoding (drafted vs undrafted)
 
@@ -189,7 +189,7 @@ Live interactive results (side-by-side Before/After replies and full Chain of Th
 ## Run
 
 ```bash
-git clone --recurse-submodules https://github.com/BobClawblaw/deepseek-v41-flash-1017-2x-dgx-sparks.git
+git clone --recurse-submodules https://github.com/cantkow/deepseek-v41-flash-1017-2x-dgx-sparks.git
 cd deepseek-v41-flash-1017-2x-dgx-sparks
 scripts/stage.sh setup      # writes config/native.env: fill in every <placeholder>
 scripts/stage.sh all        # weights, Engram, Docker engine image, assets, cache

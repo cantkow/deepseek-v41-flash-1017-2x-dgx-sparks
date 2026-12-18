@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BobClawblaw <288991054+BobClawblaw@users.noreply.github.com>
+From: Christian Antkow <368362952+cantkow@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 22:50:38 -0600
 Subject: [PATCH] sm121: tune EXL3 v3 x3gm defaults and skip idle RoCE CQ
  polling
